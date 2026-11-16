@@ -256,6 +256,12 @@ public:
     Style          style;
     RoutingOptions routing;
     std::shared_ptr<WireRouter> router;   ///< a routing backend; null = the built-in RouteWires
+    /// @brief Once a full built-in route around the nodes has been slow (over 12 ms), route on one worker thread instead
+    ///        of in the frame that needs it. An edit or a drop shows at once: the wires whose end nodes stayed put keep
+    ///        their paths and the rest run plainly until the worker's paths replace them (RoutePending, RouteReady). A
+    ///        drag reroutes only the dragged nodes' wires, as on a large graph. Off by default: every route runs in the
+    ///        call that needs it.
+    bool backgroundRouting = false;
     Highlights     highlights;   ///< what the host lights; set it and repaint
     float          snap = 10.f;   ///< world grid that moves and resizes land on; 0 = free
     EditMode       editMode   = EditMode::Direct;
@@ -361,6 +367,18 @@ public:
         dragKey_ = 0;
         resync_  = true;
     }
+    /// @brief Every wire's world-space path, rerouted only when a node frame, an edge or the options changed.
+    /// @note A backend router keeps routing live during a drag while its incremental reroute is quick. When it is slow, the
+    ///       wires that touch no dragged node keep their routed paths, the rest take the built-in router's, and the drop
+    ///       reroutes everything through the backend. Without a backend, a slow built-in route drags with plain shapes, or with
+    ///       backgroundRouting only the dragged nodes' wires move.
+    [[nodiscard]] const WirePaths& Wires() const;
+    /// @return whether a background route (backgroundRouting) is under way, or done and not yet drawn
+    [[nodiscard]] bool RoutePending() const;
+    /// @return whether a background route is done, so the next frame draws its paths (a cheap check a host can poll)
+    [[nodiscard]] bool RouteReady() const;
+    /// @brief Wait for the background routes under way and take them, so the wires are final (a test, a picture).
+    void FinishRoute() const;
     /// @return whether a proposal is showing (Propose mode, before Refresh)
     [[nodiscard]] bool Proposing() const { return graph_ != host_; }
     /// @brief Stop the gesture under way (Esc): a move or resize goes back where it started, a wire or box is dropped.
@@ -483,11 +501,6 @@ private:
     /// @brief Each of `roots` whose centre lies in a group's frame but sticks out of it slides wholly inside, below the
     ///        header, when it fits; a group slides with what it holds. Groups in `moving` are no target.
     void Settle(const NodeSet& roots, const NodeSet& moving);
-    /// @brief Every wire's world-space path, rerouted only when a node frame, an edge or the options changed.
-    /// @note A backend router keeps routing live during a drag while its incremental reroute is quick. When it is slow, the
-    ///       wires that touch no dragged node keep their routed paths, the rest take the built-in router's, and the drop
-    ///       reroutes everything through the backend. Without a backend, a slow built-in route drags with plain shapes.
-    [[nodiscard]] const WirePaths& Wires() const;
     [[nodiscard]] const NodeType& TypeOf(const Node& n) const;
     [[nodiscard]] std::vector<PortSlot> SlotsOf(const Node& n) const;
     [[nodiscard]] std::vector<PortSlot> SlotsOf(const Node& n, const Rect& frame) const;
@@ -636,6 +649,20 @@ private:
     mutable WirePaths   routed_;             ///< the backend's last paths
     mutable std::size_t backendKey_ = 0;     ///< the router and options the backend last routed with
     mutable double      backendMs_  = -1.0;  ///< how long the backend's last incremental route took; < 0 = not yet known
+    /// @brief A full built-in route running on a worker over a copy of the shown graph (backgroundRouting).
+    struct RouteJob;
+    mutable std::shared_ptr<RouteJob> job_;   ///< the route under way or done and not yet taken; null = none
+    mutable bool provisional_ = false;        ///< some of wires_ are plain stand-ins for paths a worker owes
+    mutable std::unordered_map<std::string, Rect> wiredFrames_;   ///< each shown node's frame at the last full route
+    mutable std::unordered_set<std::string> movingIds_;   ///< during a drag routed locally: the shown nodes moving with it
+    mutable bool        movingKnown_ = false;   ///< movingIds_ is this drag step's
+    mutable std::size_t stillGen_    = 0;       ///< bumped whenever what keeps still in a drag may draw differently
+    /// @brief Plain stand-ins for the wires whose end nodes moved since the last full route; the rest keep their paths.
+    void Provisional(const RoutingOptions& o) const;
+    /// @brief Route the shown graph in full on a worker; the Sync that finds it done and still current takes its paths.
+    void StartRoute(const RoutingOptions& o) const;
+    /// @brief Note each shown node's frame: wires_ is a full route of them.
+    void RememberFrames() const;
     float               fitZoom_    = 0.f;   ///< the last fit's zoom (Frame); 0 = none yet
 
     /// @brief Make the kit in effect (the Schema and Style's, under the host's) current, dropping the looks when it changed.

@@ -104,6 +104,13 @@ its handle dragging along the edges, and an open dial's gap is the flat bottom e
 by until its ends have moved well past where they would turn (`RoutingOptions::sideHysteresis`), so dragging along the
 middle doesn't flicker. A row style can be a chip (a rounded patch behind its label).
 
+**Routing in the background.** `Canvas::backgroundRouting` takes the built-in router off the frame once a full route
+has been slow (over 12 ms). An edit or a drop draws at once: wires whose end nodes stayed put keep their paths, the
+rest run plainly, and one worker thread routes the whole graph and hands its paths to the next frame (`RoutePending`,
+`RouteReady`; the Qt widget polls and repaints; `FinishRoute` waits, for tests). A drag reroutes only the dragged
+nodes' wires, plainly, and splits its draw list into what keeps still and what moves (`DrawList::still`,
+`stillKey`): the Qt widget keeps a picture of the still part and paints only the dragged cluster each frame.
+
 **Highlights** are what a host lights over the graph without editing it (`Canvas::highlights`): a glow behind nodes
 and wires (a closed group glows with the brightest thing it holds, a merged wire with the brightest it stands for),
 coloured rings, dimmed nodes, and arrows between nodes (a dashed arc whose head fills with `progress`, a flash, a loop

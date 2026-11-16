@@ -7,6 +7,7 @@
 #include <grapher/Search.h>
 
 #include <QImage>
+#include <QPixmap>
 #include <QPointF>
 #include <QPointer>
 #include <QWidget>
@@ -22,6 +23,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPainter;
+class QTimer;
 
 namespace grapher::qt {
 
@@ -34,6 +36,8 @@ using SizedImageSource = std::function<QImage(const std::string& key, QSize pixe
 /// @brief Paint a draw list with QPainter (the widget's paint, and image export).
 void Paint(QPainter& painter, const DrawList& list, const ImageSource& images = {});
 void Paint(QPainter& painter, const DrawList& list, const SizedImageSource& images);
+/// @brief Paint the commands [first, last) of a draw list (a layer of it: DrawList::still).
+void PaintRange(QPainter& painter, const DrawList& list, std::size_t first, std::size_t last, const SizedImageSource& images = {});
 
 class CanvasWidget : public QWidget {
     Q_OBJECT
@@ -138,6 +142,9 @@ private:
     SizedImageSource images_;
     bool        hostNavigation_ = false;
     bool        ownKeys_        = true;
+    QTimer*     routeWatch_     = nullptr;   ///< while a background route runs: repaints when it is done
+    QPixmap     still_;                      ///< during a drag: the picture of what keeps still (DrawList::still)
+    std::size_t stillKey_       = 0;         ///< the key that picture was painted for; 0 = none
 };
 
 } // namespace grapher::qt

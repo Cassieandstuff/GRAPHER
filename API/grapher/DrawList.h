@@ -76,6 +76,12 @@ using DrawCmd = std::variant<FillRect, Polyline, Polygon, Circle, Text, Image>;
 struct DrawList {
     Vec2                 size;   ///< the surface the list was laid out for
     std::vector<DrawCmd> cmds;
+    /// @brief During a drag on a canvas that routes in the background (Canvas::backgroundRouting): cmds[0, still) is what
+    ///        keeps still, in its own order, and the rest what moves with the drag (the dragged cards, their wires, the
+    ///        chrome over them), drawn over it. A backend may keep a picture of the still part while `stillKey` stays the
+    ///        same. 0 = no split.
+    std::size_t still    = 0;
+    std::size_t stillKey = 0;
     friend bool operator==(const DrawList&, const DrawList&) = default;
 };
 

@@ -97,7 +97,9 @@ void Paint(QPainter& p, const DrawList& list, const ImageSource& images)
     Paint(p, list, images ? SizedImageSource([&images](const std::string& key, QSize) { return images(key); }) : SizedImageSource{});
 }
 
-void Paint(QPainter& p, const DrawList& list, const SizedImageSource& images)
+void Paint(QPainter& p, const DrawList& list, const SizedImageSource& images) { PaintRange(p, list, 0, list.cmds.size(), images); }
+
+void PaintRange(QPainter& p, const DrawList& list, std::size_t first, std::size_t last, const SizedImageSource& images)
 {
     const qreal dpr = p.device() ? p.device()->devicePixelRatioF() : 1.0;
     p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -105,7 +107,9 @@ void Paint(QPainter& p, const DrawList& list, const SizedImageSource& images)
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::TextAntialiasing);
 
-    for (const DrawCmd& cmd : list.cmds) {
+    last = std::min(last, list.cmds.size());
+    for (std::size_t k = first; k < last; ++k) {
+        const DrawCmd& cmd = list.cmds[k];
         std::visit(Overloaded{
             [&](const FillRect& r) {
                 QPen pen = r.strokeWidth > 0.f ? QPen(Q(r.stroke), r.strokeWidth) : QPen(Qt::NoPen);
@@ -184,6 +188,13 @@ CanvasWidget::CanvasWidget(Canvas& canvas, QWidget* parent) : QWidget(parent), c
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
+    // A background route (Canvas::backgroundRouting) lands on a later frame: a cheap check each 15 ms asks for it.
+    routeWatch_ = new QTimer(this);
+    routeWatch_->setInterval(15);
+    connect(routeWatch_, &QTimer::timeout, this, [this] {
+        if (canvas_.RouteReady()) update();
+        else if (!canvas_.RoutePending()) routeWatch_->stop();
+    });
     // Cards that fit their width measure their lines with the font they are painted in (a copy: the canvas may outlive us).
     if (!canvas_.measure)
         canvas_.measure = [face = font()](std::string_view text, float size, bool bold) {
@@ -196,9 +207,32 @@ CanvasWidget::CanvasWidget(Canvas& canvas, QWidget* parent) : QWidget(parent), c
 
 void CanvasWidget::paintEvent(QPaintEvent*)
 {
-    QPainter p(this);
-    Paint(p, canvas_.Draw(), images_);
+    QPainter       p(this);
+    const DrawList list = canvas_.Draw();
+    if (list.still > 0 && list.still <= list.cmds.size()) {
+        // A drag: what keeps still is a picture kept while its key holds; only what moves is painted each frame.
+        const qreal dpr = devicePixelRatioF();
+        if (list.stillKey != stillKey_ || still_.size() != size() * dpr || still_.devicePixelRatio() != dpr) {
+            still_ = QPixmap(size() * dpr);
+            still_.setDevicePixelRatio(dpr);
+            QPainter q(&still_);
+            PaintRange(q, list, 0, list.still, images_);
+            stillKey_ = list.stillKey;
+        }
+        p.drawPixmap(0, 0, still_);
+        PaintRange(p, list, list.still, list.cmds.size(), images_);
+    } else {
+        if (stillKey_ != 0) {
+            still_    = {};
+            stillKey_ = 0;
+        }
+        Paint(p, list, images_);
+    }
     if (minimap_ && minimap_->isVisible()) minimap_->update();
+    if (canvas_.RoutePending() != routeWatch_->isActive()) {
+        if (canvas_.RoutePending()) routeWatch_->start();
+        else routeWatch_->stop();
+    }
 }
 
 void CanvasWidget::setMinimapShown(bool on)

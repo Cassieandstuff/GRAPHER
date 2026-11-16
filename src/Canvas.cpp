@@ -1,6 +1,7 @@
 #include <grapher/Canvas.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <array>
 #include <charconv>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -45,6 +47,35 @@ std::size_t HashText(std::string_view s)
         h ^= h >> 29;
     }
     return static_cast<std::size_t>(h ^ (h >> 32));
+}
+
+/// @brief `key` mixed with everything in `graph` a route depends on: each node's id, type, parent, dock, frame, ports and
+///        the rows that place pins, and each edge's ends, ports and line.
+/// @note Its own function, kept out of Sync: inlined into it, the loop compiles a third slower.
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+std::size_t HashGraph(std::size_t key, const Graph& graph, const Schema& schema, const RoutingOptions& o)
+{
+    const auto hs = HashText;
+    for (const Node& n : graph.nodes) {
+        key = Mix(Mix(Mix(key, hs(n.id)), hs(n.type)), n.parent.empty() ? 0 : hs(n.parent));
+        if (!n.dock.parent.empty())
+            key = Mix(Mix(Mix(key, hs(n.dock.parent)), hs(n.dock.row)),
+                      static_cast<std::size_t>(n.dock.order) * 16 + static_cast<std::size_t>(n.dock.side) * 2 + (n.dock.flush ? 1 : 0));
+        for (float f : {n.frame.x, n.frame.y, n.frame.w, n.frame.h}) key = Mix(key, Bits(f));
+        for (const PortDef& p : n.ports)
+            key = Mix(Mix(key, hs(p.id)), static_cast<std::size_t>(p.side) * 8 + static_cast<std::size_t>(p.dir) * 2 + (p.onHeader ? 1 : 0));
+        // Rows move pins (a row claims a port; a dial places it by the row's value) and grow a fitted card.
+        key = Mix(key, n.rows.size());
+        for (std::size_t k = 0; k < n.rows.size(); ++k)
+            if (!n.rows[k].port.empty()) key = Mix(Mix(Mix(key, k), hs(n.rows[k].port)), hs(n.rows[k].value));
+    }
+    for (const Edge& e : graph.edges) {
+        for (const std::string* s : {&e.id, &e.from, &e.to, &e.type, &e.fromPort, &e.toPort}) key = Mix(key, hs(*s));
+        key = Mix(key, static_cast<std::size_t>(o.LineFor(e.type, schema)) + 1);
+    }
+    return key;
 }
 
 std::string PortKey(std::string_view node, std::string_view port)
@@ -1859,23 +1890,30 @@ std::optional<DockSlot> Canvas::FindDockSlot(std::string_view nodeId, const Rect
         }
         return at != nullptr;
     };
+    // Synced once: each parent's shown frame is then a lookup. Only a parent near the frame can take it, so the host's
+    // rule (canDock) is asked about those alone.
+    Sync();
+    const float reach = std::max(frame.w, frame.h) * 2.f;
+    auto        near  = [&](const Node& p) {
+        const Node* shown = NodeById(p.id);
+        return shown && shown->frame.Inflated(reach).Intersects(frame);
+    };
     std::vector<const Node*> parents;
     if (canDock) {
         for (const Node& p : graph_->nodes)
-            if (p.id != child->id && canDock(*child, p) && !under(p)) parents.push_back(&p);
+            if (p.id != child->id && near(p) && canDock(*child, p) && !under(p)) parents.push_back(&p);
     } else {
         for (const Edge& e : graph_->edges)
             if (e.to == child->id && e.from != child->id)
-                if (const Node* p = graph_->FindNode(e.from); p && !under(*p) && std::ranges::find(parents, p) == parents.end()) parents.push_back(p);
+                if (const Node* p = graph_->FindNode(e.from); p && near(*p) && !under(*p) && std::ranges::find(parents, p) == parents.end()) parents.push_back(p);
     }
 
     std::optional<DockSlot> best;
     float                   bestShare = 0.25f;   // the slot must take at least a quarter of it
     for (const Node* p : parents) {
-        const Node* shown = ShownNode(p->id);
+        const Node* shown = NodeById(p->id);
         if (!shown) continue;
         const Rect P = shown->frame;
-        if (!P.Inflated(std::max(frame.w, frame.h) * 2.f).Intersects(frame)) continue;
         for (const PortSide side : {PortSide::Bottom, PortSide::Top, PortSide::Right, PortSide::Left}) {
             std::vector<const Node*> list;
             for (const Node& k : graph_->nodes)
@@ -1895,7 +1933,7 @@ std::optional<DockSlot> Canvas::FindDockSlot(std::string_view nodeId, const Rect
                     best      = DockSlot{p->id, side, static_cast<int>(k), slot};
                 }
                 if (k < list.size()) {
-                    const Node* ks = ShownNode(list[k]->id);
+                    const Node* ks = NodeById(list[k]->id);
                     along += (ks ? ks->frame.h : list[k]->frame.h) + style.dockGap;
                 }
             }
@@ -2147,17 +2185,32 @@ void Canvas::FitView() const
     }
 }
 
+struct Canvas::RouteJob {
+    Graph                                         graph;     ///< the shown graph, copied
+    Schema                                        schema;
+    RoutingOptions                                options;
+    std::unordered_map<std::string, std::uint8_t> sides;     ///< the side memory, carried through and back
+    std::size_t                                   key = 0;   ///< the canvas state it routes
+    WirePaths                                     wires;
+    double                                        ms     = 0.0;
+    bool                                          failed = false;
+    std::atomic<bool>                             done{false};
+};
+
 void Canvas::Sync() const
 {
     const bool     dragging = (mode_ == Mode::Moving || mode_ == Mode::Resizing) && started_;
     // With a backend, a slow live reroute leaves the settled wires alone and patches only the dragged nodes' wires.
     const bool     patch = router && dragging && backendMs_ > kLiveRouteMs;
-    // A large graph without one does the same with the built-in router: only the dragged nodes' wires move.
+    // A large graph without one does the same with the built-in router: only the dragged nodes' wires move. So does one
+    // that routes in the background once its full route is slow.
     // A host change since the last frame rebuilds everything once, even mid-drag.
-    const bool     local = !router && dragging && graph_->nodes.size() > kLargeGraph && wiresValid_ && synced_ == graph_ && !resync_;
+    const bool     slow  = backgroundRouting && routeMs_ > kLiveRouteMs;
+    const bool     local = !router && dragging && (graph_->nodes.size() > kLargeGraph || slow) && wiresValid_ && synced_ == graph_ && !resync_;
     resync_              = false;
     const bool     plain = (!router || patch) && dragging && routeMs_ > kLiveRouteMs && !local;
     RoutingOptions o     = routing;
+    bool           startJob = false;
     if (plain) o.avoidNodes = false;
     EnsureKit();
     o.card  = MetricsOf(style);
@@ -2171,7 +2224,6 @@ void Canvas::Sync() const
         optionsKey = Mix(optionsKey, Bits(f));
     optionsKey = Mix(optionsKey, static_cast<std::size_t>(kitGen_));
 
-    const auto  hs  = HashText;
     // A drag takes the dragged nodes out of their docks while it lasts, so whether one is under way is part of the key.
     std::size_t key = Mix(reinterpret_cast<std::uintptr_t>(schema_),
                           (plain ? 1u : 0u) | (patch ? 2u : 0u) | (local ? 4u : 0u) | (dragging && mode_ == Mode::Moving && hasDocks_ ? 8u : 0u));
@@ -2180,25 +2232,7 @@ void Canvas::Sync() const
     // During a drag only the canvas changes the graph, and only the dragged frames: after its first step the key is the
     // one the drag began with, mixed with those, instead of every node and edge hashed again.
     const bool shortcut = local && dragKey_ != 0;
-    if (!shortcut) {
-        for (const Node& n : graph_->nodes) {
-            key = Mix(Mix(Mix(key, hs(n.id)), hs(n.type)), n.parent.empty() ? 0 : hs(n.parent));
-            if (!n.dock.parent.empty())
-                key = Mix(Mix(Mix(key, hs(n.dock.parent)), hs(n.dock.row)),
-                          static_cast<std::size_t>(n.dock.order) * 16 + static_cast<std::size_t>(n.dock.side) * 2 + (n.dock.flush ? 1 : 0));
-            for (float f : {n.frame.x, n.frame.y, n.frame.w, n.frame.h}) key = Mix(key, Bits(f));
-            for (const PortDef& p : n.ports)
-                key = Mix(Mix(key, hs(p.id)), static_cast<std::size_t>(p.side) * 8 + static_cast<std::size_t>(p.dir) * 2 + (p.onHeader ? 1 : 0));
-            // Rows move pins (a row claims a port; a dial places it by the row's value) and grow a fitted card.
-            key = Mix(key, n.rows.size());
-            for (std::size_t k = 0; k < n.rows.size(); ++k)
-                if (!n.rows[k].port.empty()) key = Mix(Mix(Mix(key, k), hs(n.rows[k].port)), hs(n.rows[k].value));
-        }
-        for (const Edge& e : graph_->edges) {
-            for (const std::string* s : {&e.id, &e.from, &e.to, &e.type, &e.fromPort, &e.toPort}) key = Mix(key, hs(*s));
-            key = Mix(key, static_cast<std::size_t>(o.LineFor(e.type, *schema_)) + 1);
-        }
-    }
+    if (!shortcut) key = HashGraph(key, *graph_, *schema_, o);
     if (local) {
         if (!shortcut) dragKey_ = key;
         key = dragKey_;
@@ -2207,9 +2241,26 @@ void Canvas::Sync() const
     } else {
         dragKey_ = 0;
     }
+    // A background route that is done: its paths replace the stand-ins when the canvas still shows what it routed.
+    if (job_ && job_->done.load(std::memory_order_acquire)) {
+        const std::shared_ptr<RouteJob> job = std::move(job_);
+        job_.reset();
+        if (!job->failed && wiresValid_ && key == wiresKey_ && job->key == wiresKey_ && synced_ == graph_ &&
+            paths_.size() == Shown().edges.size()) {
+            wires_       = std::move(job->wires);
+            sides_       = std::move(job->sides);
+            routeMs_     = job->ms;
+            provisional_ = false;
+            ++stillGen_;
+            RememberFrames();
+            for (std::size_t i = 0; i < paths_.size(); ++i) SetPath(i);
+        }
+    }
     if (wiresValid_ && key == wiresKey_) {
         synced_      = graph_;
         syncedEdits_ = edits_;
+        // Stand-ins whose worker is gone (it routed a state since replaced): route what shows now.
+        if (provisional_ && !job_ && !dragging && backgroundRouting && !router) StartRoute(o);
         return;
     }
 
@@ -2262,6 +2313,9 @@ void Canvas::Sync() const
                         for (std::size_t a = viewUp_[it->second]; a != static_cast<std::size_t>(-1); a = viewUp_[a]) moving.insert(view_.nodes[a].id);
         }
         // The touched wires come from each moving node's own list, not a pass over every edge.
+        movingIds_.clear();
+        for (const std::string_view id : moving) movingIds_.emplace(id);
+        movingKnown_ = true;
         const Graph&             shown = Shown();
         Graph                    sub;
         std::vector<std::size_t> touched, ends;
@@ -2279,7 +2333,11 @@ void Canvas::Sync() const
         std::ranges::sort(ends);
         ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
         for (const std::size_t i : ends) sub.nodes.push_back(shown.nodes[i]);
-        for (auto& [id, path] : RouteWires(sub, *schema_, o, &sides_)) wires_[id] = std::move(path);
+        // Routing in the background, the dragged wires run plainly until the drop: a drag that carries a large cluster of
+        // docked nodes reroutes many wires on every step.
+        RoutingOptions live = o;
+        if (slow) live.avoidNodes = false;
+        for (auto& [id, path] : RouteWires(sub, *schema_, live, &sides_)) wires_[id] = std::move(path);
         if (!rebuilt && paths_.size() == shown.edges.size()) {
             // A drag changes no node or edge, only frames: the tables keep their shape, and only the touched wires'
             // paths and bounds change.
@@ -2290,6 +2348,8 @@ void Canvas::Sync() const
             return;
         }
     } else {
+        movingKnown_ = false;
+        ++stillGen_;
         useView_ = false;
         for (const Node& n : graph_->nodes)
             if (const auto t = types.find(n.type);
@@ -2322,9 +2382,18 @@ void Canvas::Sync() const
                 if (!touched && settled != routed_.end()) wires_.emplace(e.id, settled->second);
                 else if (live != quick.end()) wires_.emplace(e.id, live->second);
             }
+        } else if (slow && !dragging && wiresValid_) {
+            // The full route is slow: show the change now, and route it on the worker.
+            Provisional(o);
+            provisional_ = true;
+            startJob     = true;
         } else {
             wires_ = RouteWires(shown, *schema_, o, &sides_);
-            if (!plain) routeMs_ = elapsed();
+            if (!plain) {
+                routeMs_     = elapsed();
+                provisional_ = false;
+                RememberFrames();
+            }
         }
     }
     wiresKey_    = key;
@@ -2361,6 +2430,84 @@ void Canvas::Sync() const
         for (const std::string* end : {&e.from, &e.to})
             if (const auto it = index_.find(*end); it != index_.end()) incident_[it->second].push_back(static_cast<std::uint32_t>(i));
         SetPath(i);
+    }
+    // One worker at a time: while one runs, the stand-ins wait for it to finish (see the early return above).
+    if (startJob && !job_) StartRoute(o);
+}
+
+bool Canvas::RoutePending() const { return job_ != nullptr; }
+
+bool Canvas::RouteReady() const { return job_ && job_->done.load(std::memory_order_acquire); }
+
+void Canvas::FinishRoute() const
+{
+    // A worker that finds its state replaced is followed by one for the state now shown: wait for that too.
+    for (int round = 0; round < 8 && job_; ++round) {
+        while (!job_->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        Sync();
+    }
+}
+
+void Canvas::RememberFrames() const
+{
+    wiredFrames_.clear();
+    for (const Node& n : Shown().nodes) wiredFrames_.emplace(n.id, n.frame);
+}
+
+void Canvas::Provisional(const RoutingOptions& o) const
+{
+    const Graph& shown = Shown();
+    std::unordered_map<std::string_view, const Node*> byId;
+    byId.reserve(shown.nodes.size());
+    for (const Node& n : shown.nodes) byId.emplace(n.id, &n);
+    auto still = [&](const std::string& id) {
+        const auto now = byId.find(id);
+        const auto was = wiredFrames_.find(id);
+        return now != byId.end() && was != wiredFrames_.end() && now->second->frame == was->second;
+    };
+    WirePaths                       next;
+    Graph                           moved;
+    std::unordered_set<std::string> ends;
+    for (const Edge& e : shown.edges) {
+        if (const auto old = wires_.find(e.id); old != wires_.end() && still(e.from) && still(e.to)) {
+            next.emplace(e.id, std::move(old->second));
+            continue;
+        }
+        moved.edges.push_back(e);
+        ends.insert(e.from);
+        ends.insert(e.to);
+    }
+    for (const Node& n : shown.nodes)
+        if (ends.contains(n.id)) moved.nodes.push_back(n);
+    RoutingOptions quick = o;
+    quick.avoidNodes     = false;
+    for (auto& [id, path] : RouteWires(moved, *schema_, quick)) next.insert_or_assign(id, std::move(path));
+    wires_ = std::move(next);
+}
+
+void Canvas::StartRoute(const RoutingOptions& o) const
+{
+    auto job     = std::make_shared<RouteJob>();
+    job->graph   = Shown();
+    job->schema  = *schema_;
+    job->options = o;
+    job->sides   = sides_;
+    job->key     = wiresKey_;
+    job_         = job;
+    auto run = [job] {
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            job->wires = RouteWires(job->graph, job->schema, job->options, &job->sides);
+        } catch (...) {
+            job->failed = true;
+        }
+        job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        job->done.store(true, std::memory_order_release);
+    };
+    try {
+        std::thread(run).detach();
+    } catch (...) {
+        run();   // no thread to be had: route here
     }
 }
 
@@ -2505,6 +2652,8 @@ bool Canvas::PointerDown(Vec2 at, Button button, Modifiers mods)
 
 void Canvas::StartMove()
 {
+    ++stillGen_;   // a new drag: what keeps still is drawn afresh
+    movingKnown_ = false;
     mode_ = Mode::Moving;
     origin_.clear();
     // A selected group takes everything it holds along.
@@ -2685,6 +2834,9 @@ bool Canvas::PointerUp(Vec2 at, Button)
     }
     case Mode::Moving:
         if (started_) {
+            // Until the drop lands, its lookups (the dock slot under it) see the canvas as the drag showed it: the wires
+            // as they were routed for the last step, not a full route of a state that is about to change.
+            mode_ = Mode::Moving;
             // Dropped with its centre in a group: it goes in. Members carried by a moved group stay where they are in it.
             NodeSet roots, moving;
             for (const auto& [id, frame] : origin_) {
@@ -2726,6 +2878,7 @@ bool Canvas::PointerUp(Vec2 at, Button)
                 for (const std::string& id : roots)
                     if (Node* n = graph_->FindNode(id); n && n->parent != parent && n->id != parent) n->parent = parent;
             }
+            mode_ = Mode::Idle;
             Changed(Intent{"Move", MovedFrames()});
         } else if (Gesture("click", downHit_, at, downMods_)) {
             // a click the kit binds: its action runs
@@ -2936,6 +3089,15 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
     }
 
     Sync();
+    // During a drag that reroutes only what it moves (backgroundRouting), what keeps still is drawn first and what moves
+    // after it, so a backend can keep a picture of the still part: each command is marked as one or the other.
+    const bool        layered = chrome && backgroundRouting && movingKnown_ && mode_ == Mode::Moving && started_;
+    std::vector<char> moves, labelMoves, topMoves;
+    auto              tagTo = [&](bool m) {
+        if (layered) moves.resize(c.size(), m ? 1 : 0);
+    };
+    auto movingNode = [&](std::string_view id) { return layered && movingIds_.contains(std::string(id)); };
+    tagTo(false);   // the background and the grid
     // What the host lights, resolved to what is drawn: a hidden node's glow to its closed group, a merged wire's to the
     // wire drawn for it, the brightest winning.
     std::unordered_map<std::string_view, float> nodeGlow, wireGlow;
@@ -3044,6 +3206,7 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
                              detailLine->color, detailLine->bold, false, false, static_cast<Align>(detailLine->align), detailLine->italic});
     }
 
+    tagTo(false);   // the groups keep still; their frames are in the still part's key
     // Pictures hanging below cards, over the groups and under every wire and card: a card overlapping a neighbour's
     // picture covers it.
     const float hang = HangReach() * z;
@@ -3052,8 +3215,10 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
         const Rect  fr = cam.ToScreen(n.frame);   // first, cheaply: could anything hanging from it be on screen?
         if (hang <= 0.f || fr.Bottom() > viewport.y || fr.Bottom() + hang < 0.f || fr.Right() < 0.f || fr.x > viewport.x) continue;
         if (grouped_[i] || !Visible(n)) continue;
-        if (const auto r = BelowImageRect(n, cam); r && r->Intersects(Rect{0, 0, viewport.x, viewport.y}))
+        if (const auto r = BelowImageRect(n, cam); r && r->Intersects(Rect{0, 0, viewport.x, viewport.y})) {
             c.push_back(Image{*r, LiveOf(n)->image, s.corner * z * 0.5f});
+            tagTo(movingNode(n.id));
+        }
     }
 
     // Edges, under the nodes; their labels go on top of everything, so a short edge between two cards still reads.
@@ -3107,6 +3272,12 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
             labels.push_back(Text{{mid.x - w * 0.5f, mid.y - fs * 0.8f, w, fs * 1.6f}, e.label, fs, look.labelColor, false, false, false,
                                   Align::Center});
         }
+        if (layered) {
+            const bool m = movingNode(e.from) || movingNode(e.to);
+            tagTo(m);
+            labelMoves.resize(labels.size(), m ? 1 : 0);
+            topMoves.resize(topWires.size(), m ? 1 : 0);
+        }
     }
 
     // A connection being drawn.
@@ -3127,6 +3298,7 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
             if (to) b = pinOf(*to, connectPort_).value_or(SideAnchor(to->frame, FacingSides(from->frame, to->frame).second));
             c.push_back(Polyline{ToScreen(cam, Route(a, b, EdgeLine::Curve)), refused_.node.empty() ? s.selection : s.refused, 2.f, true});
         }
+    tagTo(true);
 
     auto drawHandles = [&](const Node& n, const Rect& r, bool sel) {
         const float hr = HandleRadius(s, z);
@@ -3143,6 +3315,7 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
     auto drawLive = [&](const Node& shownNode) {
         if (!cam.ToScreen(shownNode.frame).Intersects(screenView)) return;   // off screen: no lookup either
         drawNode(*LiveOf(shownNode), shownNode.frame);                        // no copy: content and place apart
+        tagTo(movingNode(shownNode.id));
     };
     drawNode = [&](const Node& n, const Rect& frame) {
         const NodeType& t    = TypeOf(n);
@@ -3343,8 +3516,11 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
             if (sel || g->id == hovered_ || g->id == connectTo_) drawHandles(*g, cam.ToScreen(g->frame), sel);
         }
 
+    tagTo(true);   // a group's handles
     c.insert(c.end(), topWires.begin(), topWires.end());
+    if (layered) moves.insert(moves.end(), topMoves.begin(), topMoves.end());
     for (const Arrow& a : highlights.arrows) DrawArrow(c, a, cam);
+    tagTo(false);
 
     // A row being reordered: a line where it would go.
     if (chrome && mode_ == Mode::RowReorder && started_ && reorderTo_ >= 0)
@@ -3375,9 +3551,35 @@ DrawList Canvas::Render(const Camera& cam, Vec2 viewport, bool chrome) const
                     if (const Node* to = NodeById(e.to))
                         c.push_back(FillRect{cam.ToScreen(to->frame).Inflated(3.f), Color{0, 0, 0, 0}, s.selection, 1.5f, s.corner * z});
         }
+    tagTo(true);   // the chrome over the drag
     c.insert(c.end(), labels.begin(), labels.end());
+    if (layered) moves.insert(moves.end(), labelMoves.begin(), labelMoves.end());
     // Zoomed far out, text is noise: only the shapes draw.
-    if (z < s.textZoom) std::erase_if(c, [](const DrawCmd& d) { return std::holds_alternative<Text>(d); });
+    const bool shapesOnly = z < s.textZoom;
+    if (layered) {
+        // What keeps still first, then what moves, each in its own order.
+        std::vector<DrawCmd> still, moved;
+        still.reserve(c.size());
+        for (std::size_t k = 0; k < c.size(); ++k) {
+            if (shapesOnly && std::holds_alternative<Text>(c[k])) continue;
+            (k < moves.size() && moves[k] ? moved : still).push_back(std::move(c[k]));
+        }
+        out.still = still.size();
+        still.insert(still.end(), std::make_move_iterator(moved.begin()), std::make_move_iterator(moved.end()));
+        c = std::move(still);
+        // Whatever would draw the still part differently: the view, the drag, a route landing, the groups' frames, what is lit.
+        std::size_t key = Mix(Mix(Mix(Mix(stillGen_, Bits(cam.pan.x)), Bits(cam.pan.y)), Bits(cam.zoom)), Mix(Bits(viewport.x), Bits(viewport.y)));
+        key             = Mix(Mix(Mix(key, static_cast<std::size_t>(kitGen_)), viewRev_), HashText(selEdge_));
+        for (const Node* g : groups)
+            for (const float f : {g->frame.x, g->frame.y, g->frame.w, g->frame.h}) key = Mix(key, Bits(f));
+        for (const auto& [id, v] : highlights.glow) key = Mix(Mix(key, HashText(id)), Bits(v));
+        for (const auto& [id, v] : highlights.edgeGlow) key = Mix(Mix(key, HashText(id)), Bits(v));
+        for (const auto& id : highlights.dimmed) key = Mix(key, HashText(id));
+        key          = Mix(Mix(key, highlights.rings.size()), highlights.arrows.size());
+        out.stillKey = key == 0 ? 1 : key;
+    } else if (shapesOnly) {
+        std::erase_if(c, [](const DrawCmd& d) { return std::holds_alternative<Text>(d); });
+    }
 
     if (chrome && mode_ == Mode::Marquee && started_)
         c.push_back(FillRect{Rect::FromPoints(downAt_, pointer_), s.marquee, s.selection, 1.f});

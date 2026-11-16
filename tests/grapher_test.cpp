@@ -3949,6 +3949,335 @@ void TestKitPillsAndDial()
     }
     CHECK((ring && needle && handle && labelText && reading));
 }
+
+// ── Editing speed on a graph the size of a character's behaviour ─────────────
+
+/// @brief A graph shaped like a behaviour: `n` cards with pointer rows in `boxes` folders, a tree of wires from each
+///        card's rows to its children's inputs, every third child docked under its parent.
+struct BehaviourGraph {
+    grapher::Schema schema;
+    grapher::Graph  graph;
+};
+
+BehaviourGraph MakeBehaviourGraph(int n, int boxes)
+{
+    BehaviourGraph b;
+    grapher::NodeType card{"card", "Card"};
+    card.width  = 200.f;
+    card.height = 40.f;
+    card.fitHeight = true;
+    b.schema.nodeTypes.push_back(card);
+    grapher::NodeType box{"box", "Folder"};
+    box.shape     = grapher::NodeShape::Group;
+    box.groupMode = grapher::GroupMode::Members;
+    b.schema.nodeTypes.push_back(box);
+    b.schema.edgeTypes.push_back({"child", "child"});
+    const int perBox = (n + boxes - 1) / boxes;
+    for (int k = 0; k < boxes; ++k) b.graph.nodes.push_back({"box" + std::to_string(k), "box", {k * 2400.f - 40.f, -60.f, 2300.f, 4000.f}});
+    for (int i = 0; i < n; ++i) {
+        const int      k = i / perBox, j = i % perBox;
+        grapher::Node  node{"n" + std::to_string(i), "card", {k * 2400.f + (j % 8) * 280.f, (j / 8) * 260.f, 200.f, 160.f}};
+        node.parent = "box" + std::to_string(k);
+        node.ports.push_back({"in", "", "", grapher::PortDir::In, grapher::PortSide::Left, -1, "", true});
+        for (int r = 0; r < 4; ++r) {
+            const std::string port = "r" + std::to_string(r);
+            node.ports.push_back({port, "", "", grapher::PortDir::Out, grapher::PortSide::Right});
+            node.rows.push_back({"row" + std::to_string(r), "pointer " + std::to_string(r), "", "", port});
+        }
+        if (j > 0) {
+            const int parent = k * perBox + (j - 1) / 3;
+            b.graph.edges.push_back({"e" + std::to_string(i), "n" + std::to_string(parent), node.id, "child",
+                                     "", "r" + std::to_string((j - 1) % 3), "in"});
+            if (j % 3 == 0) node.dock = {"n" + std::to_string(parent), grapher::PortSide::Bottom, 0};
+        }
+        b.graph.nodes.push_back(std::move(node));
+    }
+    return b;
+}
+
+void TestBehaviourDragSpeed()
+{
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+    for (const int n : {300, 1200, -300, -1200}) {
+        const bool           background = n < 0;
+        BehaviourGraph       b = MakeBehaviourGraph(std::abs(n), 6);
+        grapher::Canvas      c(b.graph, b.schema);
+        c.backgroundRouting = background;
+        c.SetViewport({1600, 900});
+        c.docking = true;
+        // A host's rule like Behavior Kit's: a child docks to a node that points at it, found by a pass over the wires.
+        c.canDock = [&c](const grapher::Node& child, const grapher::Node& parent) {
+            if (child.parent != parent.parent) return false;
+            return std::ranges::any_of(c.GetGraph().edges, [&](const grapher::Edge& e) { return e.from == parent.id && e.to == child.id; });
+        };
+        auto t0 = Clock::now();
+        c.CenterOn("n7", 0.6f);
+        (void)c.Draw();
+        const double first = ms(t0);
+        // A free card dragged across its box in 40 steps, each a pointer move and a frame.
+        const grapher::Vec2 grab = c.ScreenRectOf("n7").Center();
+        c.PointerDown(grab, grapher::Button::Left, {});
+        double worst = 0, total = 0;
+        for (int k = 1; k <= 40; ++k) {
+            t0 = Clock::now();
+            c.PointerMove(grab + grapher::Vec2{k * 6.f, k * 3.f});
+            (void)c.Draw();
+            const double step = ms(t0);
+            total += step;
+            worst = std::max(worst, step);
+        }
+        t0 = Clock::now();
+        c.PointerUp(grab + grapher::Vec2{240, 120}, grapher::Button::Left);
+        (void)c.Draw();
+        const double drop = ms(t0);
+        // A docked card dragged off its parent, and back over its slot.
+        const grapher::Vec2 dgrab = c.ScreenRectOf("n3").Center();
+        c.PointerDown(dgrab, grapher::Button::Left, {});
+        double dworst = 0, dtotal = 0;
+        for (int k = 1; k <= 40; ++k) {
+            t0 = Clock::now();
+            c.PointerMove(dgrab + grapher::Vec2{(k < 20 ? k : 40 - k) * 8.f, 0});
+            (void)c.Draw();
+            const double step = ms(t0);
+            dtotal += step;
+            dworst = std::max(dworst, step);
+        }
+        t0 = Clock::now();
+        c.PointerUp(dgrab, grapher::Button::Left);
+        (void)c.Draw();
+        const double ddrop = ms(t0);
+        std::printf("  %d-card behaviour%s: first %.1f ms; drag step %.2f ms (worst %.2f), drop %.2f ms; docked drag step %.2f ms (worst %.2f), drop %.2f ms\n",
+                    std::abs(n), background ? ", routed in the background" : "", first, total / 40, worst, drop, dtotal / 40, dworst, ddrop);
+        c.FinishRoute();
+#ifdef NDEBUG
+        // Routed in the background, a drag step and a drop stay well inside a frame (a full route here takes over 100 ms).
+        if (background && std::abs(n) == 1200) {
+            CHECK(total / 40 <= 4.0 && dtotal / 40 <= 4.0);
+            CHECK(drop <= 30.0 && ddrop <= 30.0);
+        }
+#endif
+    }
+}
+
+
+/// @brief Cards wired port to port in a scatter that the router must work around: slow enough that a full route takes
+///        well over a frame.
+BehaviourGraph MakeScatter(int n)
+{
+    BehaviourGraph b;
+    grapher::NodeType card{"card", "Card"};
+    card.width  = 200.f;
+    card.height = 120.f;
+    b.schema.nodeTypes.push_back(card);
+    b.schema.edgeTypes.push_back({"child", "child"});
+    unsigned seed = 7;
+    for (int i = 0; i < n; ++i) {
+        seed = seed * 1103515245u + 12345u;
+        grapher::Node node{"n" + std::to_string(i), "card",
+                           {(i % 12) * 280.f + static_cast<float>(seed % 61), (i / 12) * 200.f + static_cast<float>((seed >> 8) % 47), 200.f,
+                            100.f + static_cast<float>((seed >> 16) % 4) * 10.f}};
+        node.ports.push_back({"in", "", "", grapher::PortDir::In, grapher::PortSide::Left});
+        node.ports.push_back({"out", "", "", grapher::PortDir::Out, grapher::PortSide::Right});
+        if (i > 0) b.graph.edges.push_back({"e" + std::to_string(i), "n" + std::to_string((i - 1) / 2), node.id, "child", "", "out", "in"});
+        b.graph.nodes.push_back(std::move(node));
+    }
+    return b;
+}
+
+void TestBackgroundRouting()
+{
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+    BehaviourGraph b = MakeScatter(140);
+    grapher::Canvas c(b.graph, b.schema);
+    c.SetViewport({1600, 900});
+    c.backgroundRouting = true;
+    auto t0 = Clock::now();
+    c.CenterOn("n20", 0.8f);
+    (void)c.Draw();
+    const double first = ms(t0);
+    CHECK(!c.RoutePending());   // the first route runs in place: nothing is known of its speed yet
+    const grapher::WirePaths before = c.Wires();
+
+    // A drag moves only the dragged card's wires; the others keep their routed paths.
+    const grapher::Vec2 grab = c.ScreenRectOf("n20").Center();
+    c.PointerDown(grab, grapher::Button::Left, {});
+    double worst = 0;
+    for (int k = 1; k <= 20; ++k) {
+        t0 = Clock::now();
+        c.PointerMove(grab + grapher::Vec2{k * 9.f, k * 5.f});
+        (void)c.Draw();
+        worst = std::max(worst, ms(t0));
+    }
+    auto touches = [&](const std::string& edge, const std::string& node) {
+        const grapher::Edge* e = c.GetGraph().FindEdge(edge);
+        return e && (e->from == node || e->to == node);
+    };
+    bool keptWhileDragging = true, movedWhileDragging = false;
+    for (const auto& [id, path] : c.Wires()) {
+        if (!touches(id, "n20")) keptWhileDragging = keptWhileDragging && before.at(id) == path;
+        else movedWhileDragging = movedWhileDragging || before.at(id) != path;
+    }
+    CHECK(keptWhileDragging);
+    CHECK(movedWhileDragging);
+
+    // The drop shows at once, and the worker's route takes over.
+    t0 = Clock::now();
+    c.PointerUp(grab + grapher::Vec2{180, 100}, grapher::Button::Left);
+    (void)c.Draw();
+    const double drop = ms(t0);
+    CHECK(c.RoutePending());
+    for (const auto& [id, path] : c.Wires())
+        if (!touches(id, "n20")) CHECK(before.at(id) == path);
+    c.FinishRoute();
+    CHECK(!c.RoutePending());
+    CHECK(!c.RouteReady());
+    // The same paths a canvas routing in place draws for the graph as it now is.
+    grapher::Graph  copy = c.GetGraph();
+    grapher::Canvas ref(copy, b.schema);
+    ref.SetViewport({1600, 900});
+    CHECK(c.Wires() == ref.Wires());
+
+    // An edit while the worker runs: the stale route is dropped and the one after it is taken.
+    c.GetGraph().FindNode("n33")->frame.x += 300.f;
+    c.GraphChanged();
+    (void)c.Draw();
+    CHECK(c.RoutePending());
+    c.GetGraph().FindNode("n34")->frame.y += 250.f;
+    c.GraphChanged();
+    (void)c.Draw();
+    c.FinishRoute();
+    CHECK(!c.RoutePending());
+    grapher::Graph  copy2 = c.GetGraph();
+    grapher::Canvas ref2(copy2, b.schema);
+    ref2.SetViewport({1600, 900});
+    CHECK(c.Wires() == ref2.Wires());
+
+    // Off, every route runs in the call that needs it.
+    grapher::Canvas still(b.graph, b.schema);
+    still.SetViewport({1600, 900});
+    (void)still.Draw();
+    b.graph.nodes[5].frame.x += 120.f;
+    still.GraphChanged();
+    (void)still.Draw();
+    CHECK(!still.RoutePending());
+    std::printf("  background routing, 140 scattered cards: first route %.1f ms, drag step worst %.2f ms, drop %.2f ms\n", first, worst, drop);
+#ifdef NDEBUG
+    CHECK(first > 12.0);   // the graph is slow enough to route in the background
+    CHECK(drop < first / 2);
+#endif
+}
+
+void TestDragLayers()
+{
+    // A canvas that routes in the background splits a drag's draw list: what keeps still first, what moves after it.
+    BehaviourGraph b = MakeScatter(140);
+    grapher::Canvas c(b.graph, b.schema);
+    c.SetViewport({1600, 900});
+    c.backgroundRouting = true;
+    c.CenterOn("n20", 0.8f);
+    (void)c.Draw();
+    CHECK(c.Draw().still == 0);   // no drag: one list
+    auto hasCard = [](const grapher::DrawList& l, std::size_t first, std::size_t last, const grapher::Rect& r) {
+        for (std::size_t k = first; k < last; ++k)
+            if (const auto* f = std::get_if<grapher::FillRect>(&l.cmds[k]); f && std::abs(f->rect.x - r.x) < 0.5f && std::abs(f->rect.y - r.y) < 0.5f &&
+                                                                       std::abs(f->rect.w - r.w) < 0.5f)
+                return true;
+        return false;
+    };
+    const grapher::Vec2 grab = c.ScreenRectOf("n20").Center();
+    c.PointerDown(grab, grapher::Button::Left, {});
+    c.PointerMove(grab + grapher::Vec2{12, 6});
+    (void)c.Draw();
+    c.PointerMove(grab + grapher::Vec2{24, 12});
+    const grapher::DrawList first = c.Draw();
+    CHECK(first.still > 0 && first.still < first.cmds.size() && first.stillKey != 0);
+    CHECK(hasCard(first, first.still, first.cmds.size(), c.ScreenRectOf("n20")));   // the dragged card moves
+    CHECK(!hasCard(first, 0, first.still, c.ScreenRectOf("n20")));
+    CHECK(hasCard(first, 0, first.still, c.ScreenRectOf("n21")));                  // a neighbour keeps still
+    // The next step keeps the still part's key, so a backend keeps its picture.
+    c.PointerMove(grab + grapher::Vec2{36, 18});
+    const grapher::DrawList second = c.Draw();
+    CHECK(second.stillKey == first.stillKey && second.still == first.still);
+    // A pan draws the still part differently.
+    c.PanBy({30, 0});
+    CHECK(c.Draw().stillKey != first.stillKey);
+    c.PointerUp(grab + grapher::Vec2{36, 18}, grapher::Button::Left);
+    CHECK(c.Draw().still == 0);   // the drop: one list again
+    c.FinishRoute();
+
+    // Off, a drag draws one list.
+    grapher::Canvas plain(b.graph, b.schema);
+    plain.SetViewport({1600, 900});
+    plain.CenterOn("n20", 0.8f);
+    (void)plain.Draw();
+    const grapher::Vec2 at = plain.ScreenRectOf("n20").Center();
+    plain.PointerDown(at, grapher::Button::Left, {});
+    plain.PointerMove(at + grapher::Vec2{20, 10});
+    plain.PointerMove(at + grapher::Vec2{40, 20});
+    CHECK(plain.Draw().still == 0);
+    plain.PointerUp(at + grapher::Vec2{40, 20}, grapher::Button::Left);
+}
+
+void TestDropRoutesOnce()
+{
+    // The drop routes once: its lookups (the dock slot under it) see the drag's state, not a full route of the state
+    // about to change.
+    // A backend slow enough that the drag patches only the dragged wires; the drop docks the card under its parent.
+    struct SlowRouter : CountingRouter {
+        grapher::WirePaths Route(const grapher::Graph& g, const grapher::Schema& s, const grapher::RoutingOptions& o) override
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)CountingRouter::Route(g, s, o);
+            grapher::WirePaths out;
+            for (const grapher::Edge& e : g.edges)
+                if (const grapher::Node *a = g.FindNode(e.from), *b = g.FindNode(e.to); a && b) out[e.id] = {a->frame.Center(), b->frame.Center()};
+            return out;
+        }
+    };
+    BehaviourGraph b = MakeScatter(30);
+    grapher::Canvas c(b.graph, b.schema);
+    c.SetViewport({1600, 900});
+    c.docking   = true;
+    auto router = std::make_shared<SlowRouter>();
+    c.router    = router;
+    c.CenterOn("n5", 1.f);
+    (void)c.Draw();
+    const grapher::Rect parent = c.FrameOf("n2"), card = c.FrameOf("n5");
+    const grapher::Vec2 grab   = c.ScreenRectOf("n5").Center();
+    const grapher::Vec2 by{(parent.x - card.x) * c.camera.zoom, (parent.Bottom() + c.style.dockGap - card.y) * c.camera.zoom};
+    c.PointerDown(grab, grapher::Button::Left, {});
+    for (int k = 1; k <= 5; ++k) {
+        c.PointerMove(grab + by * (static_cast<float>(k) / 5.f));
+        (void)c.Draw();
+    }
+    const int before = router->calls;
+    c.PointerUp(grab + by, grapher::Button::Left);
+    (void)c.Draw();
+    CHECK(c.GetGraph().FindNode("n5")->dock.parent == "n2");
+    CHECK(router->calls - before == 1);
+
+    // The dock slot under a drag asks the host's rule about the nodes near it alone.
+    BehaviourGraph big = MakeBehaviourGraph(1200, 6);
+    grapher::Canvas d(big.graph, big.schema);
+    d.SetViewport({1600, 900});
+    d.docking = true;
+    int asked = 0;
+    d.canDock = [&](const grapher::Node&, const grapher::Node&) {
+        ++asked;
+        return true;
+    };
+    d.CenterOn("n7", 0.6f);
+    (void)d.Draw();
+    const grapher::Vec2 at = d.ScreenRectOf("n7").Center();
+    d.PointerDown(at, grapher::Button::Left, {});
+    d.PointerMove(at + grapher::Vec2{20, 0});
+    asked = 0;
+    (void)d.Draw();
+    CHECK(asked > 0 && asked < 100);
+    d.PointerUp(at + grapher::Vec2{20, 0}, grapher::Button::Left);
+}
 } // namespace
 
 int main()
@@ -4016,6 +4345,10 @@ int main()
     TestTitlesOfLookalikeCards();
     TestImageSlots();
     TestImageInput();
+    TestBehaviourDragSpeed();
+    TestBackgroundRouting();
+    TestDragLayers();
+    TestDropRoutesOnce();
     if (g_failed) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failed);
         return EXIT_FAILURE;
